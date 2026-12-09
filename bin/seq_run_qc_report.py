@@ -26,20 +26,7 @@ def read_filtered_read_count(fastp_path):
         mean_filtered_read_length = data["summary"]["after_filtering"]["read1_mean_length"]
         gc_content = data["summary"]["after_filtering"]["gc_content"]
     f.close()
-            #raw_read1_section_found = False
-        #filtered_read1_section_found = False
-        #for line in f:
-        #    if "Read1 before filtering" in line:
-        #        raw_read1_section_found = True
-        #    elif raw_read1_section_found and "total reads:" in line:
-        #        # Split on ':' and convert the second part to int
-        #        raw_reads = int(line.strip().split(":")[1].strip())
-        #    if "Read1 after filtering:" in line:
-        #        filtered_read1_section_found = True
-        #    elif filtered_read1_section_found and "total reads:" in line:
-                # Split on ':' and convert the second part to int
-        #        filtered_reads = int(line.strip().split(":")[1].strip())
-        #print(f"Filtered reads: {filtered_reads}")
+       
     return raw_reads, quality_filtered_reads,  mean_raw_read_length,  mean_filtered_read_length, gc_content
 
 def main():
@@ -78,8 +65,7 @@ def main():
                     if m:
                         rRNA_cleaned_reads = (int(float(m.group(1)))) // 2  # divide by 2 for paired-end
                         break
-            #first_line = next(f)
-            #qt_reads = int(first_line[0].strip())
+         
         f.close()
         summary_dict[sample]["rRNA_cleaned_reads"] = rRNA_cleaned_reads
 
@@ -131,6 +117,7 @@ def main():
         .rename(columns={"index": "Sample"})
     )
    #run_data_df = pd.DataFrame([([k] + v) for k, v in summary_dict.items()], columns=['Sample','raw_reads','quality_filtered_reads','mean_raw_read_length','mean_filtered_read_length','gc_content','rRNA_cleaned_reads','phix_cleaned_reads'])
+    run_data_df['gc_content'] = run_data_df['gc_content'].apply(lambda x: float("{:.2f}".format(x)))
     run_data_df['percent_qfiltered'] = run_data_df['quality_filtered_reads'] / run_data_df['raw_reads'] * 100
     run_data_df['percent_qfiltered'] = run_data_df['percent_qfiltered'].apply(lambda x: float("{:.2f}".format(x)))
     run_data_df['percent_cleaned'] = run_data_df['phix_cleaned_reads'] / run_data_df['raw_reads'] * 100
@@ -150,24 +137,9 @@ def main():
     )
     
     run_data_df = run_data_df.sort_values("Sample")
-    #run_data_df['raw_reads_flag'] = np.where((run_data_df['raw_reads'] < args.raw_reads_threshold), f"Less than {format_millions(args.raw_reads_threshold)} raw reads", "")
     run_data_df['qfiltered_reads_flag'] = np.where((run_data_df['quality_filtered_reads'] < args.qfiltered_reads_threshold), f"Less than {format_millions(args.qfiltered_reads_threshold)} quality filtered reads", "")
     run_data_df['clean_reads_flag'] = np.where((run_data_df['phix_cleaned_reads'] < args.clean_reads_threshold), f"Less than {format_millions(args.clean_reads_threshold)} clean reads", "")
-    # run_data_df["QC_FLAG"] = np.where(
-    #     (run_data_df['quality_filtered_reads'] < args.qfiltered_reads_threshold),
-    #     "RED",
-    #     np.where(
-    #         ((run_data_df['raw_reads'] < args.raw_reads_threshold) &
-    #         (run_data_df['quality_filtered_reads'] >= args.qfiltered_reads_threshold)),
-    #         "ORANGE",
-    #         np.where(
-    #             ((run_data_df['raw_reads'] >= args.raw_reads_threshold) &
-    #             (run_data_df['quality_filtered_reads'] >= args.qfiltered_reads_threshold)), 
-    #             "GREEN",
-    #             ""
-    #         )
-    #     )
-    # )
+   
 
     run_data_df["QC_FLAG"] = np.where(
         (run_data_df['phix_cleaned_reads'] < args.clean_reads_threshold),
@@ -185,35 +157,8 @@ def main():
         )
     )
 
-    run_data_df.to_csv("run_qc_report.txt", index = None, sep="\t")
 
-    summary_table = run_data_df.to_html(index=False).replace('<table border="1" class="dataframe">','<table class="table table-striped">') # use bootstrap styling
-    html_string = '''
-    <html>
-        <head>
-            <link rel="stylesheet" href="https://maxcdn.bootstrapcdn.com/bootstrap/3.3.1/css/bootstrap.min.css">
-            <style>body{ margin:0 100; background:whitesmoke; }</style>
-        </head>
-        <body>
-            <h1>Quality check report</h1>
-            <blockquote>
-            <p><b> Definitions:</b></p>
-            <p><b> raw_reads </b>= total raw reads sequenced </p>
-            <p><b> quality-filtered reads </b>= total reads left-over after adapter trimming and quality filtering </p>
-            <p><b> percent_qfiltered </b>= (quality filtered/raw_reads x 100)</p>
-            <p><b> percent_cleaned </b>= (cleaned reads/raw_reads x 100)</p>
-            </blockquote>
-            <!-- *** Section 1 *** --->
-            ''' + summary_table + '''
-        </body>
-    </html>'''
-
-    report = open("run_qc_report.html", "w")
-    report.write(html_string)
-    report.close()
-    
-
-    # === STACKED BAR PLOT (PERCENTAGES, SAMPLE ON Y-AXIS) ===
+        # === STACKED BAR PLOT (PERCENTAGES, SAMPLE ON Y-AXIS) ===
 
     # Convert Int64 (nullable) to plain float to avoid index-alignment NaN issues
     _raw   = run_data_df["raw_reads"].astype(float).values
@@ -355,5 +300,50 @@ def main():
         plt.savefig(f"{sample}_read_origin_stacked_pct.pdf", bbox_inches='tight')
 
         plt.close()
+
+
+
+    new_names = ["Sample", "Raw reads", "Quality filtered reads", "Mean raw read length", "Mean filtered read length", "GC content", "rRNA cleaned reads", "PhiX cleaned reads", "% qfiltered", "% cleaned", "Quality filtered reads flag", "Clean reads flag", "QC flag"]
+    run_data_df.columns = new_names
+
+    run_data_df.to_csv("run_qc_report.txt", index = None, sep="\t")
+    count_cols = ["Raw reads", "Quality filtered reads", "rRNA cleaned reads", "PhiX cleaned reads"]
+    summary_table = run_data_df.to_html(
+        index=False,
+        formatters={
+            col: lambda value: f"{value:,}" if pd.notna(value) else ""
+            for col in count_cols
+        },
+    ).replace('<table border="1" class="dataframe">','<table class="table table-striped">') # use bootstrap styling
+    html_string = '''
+    <html>
+        <head>
+            <link rel="stylesheet" href="https://maxcdn.bootstrapcdn.com/bootstrap/3.3.1/css/bootstrap.min.css">
+            <style>
+                body { margin:0 100; background:whitesmoke; }
+                table { table-layout: fixed; width: 100%; }
+                .table th, .table td { overflow-wrap: anywhere; text-align: center; vertical-align: middle; }
+            </style>
+        </head>
+        <body>
+            <h1>Quality check report</h1>
+            <blockquote>
+            <p><b> Definitions:</b></p>
+            <p><b> Raw reads </b>= total raw reads sequenced </p>
+            <p><b> Quality-filtered reads </b>= total reads left-over after adapter trimming and quality filtering </p>
+            <p><b> Percent quality filtered </b>= (quality filtered/raw_reads x 100)</p>
+            <p><b> Percent cleaned </b>= (cleaned reads/raw_reads x 100)</p>
+            </blockquote>
+            <!-- *** Section 1 *** --->
+            ''' + summary_table + '''
+        </body>
+    </html>'''
+
+    report = open("run_qc_report.html", "w")
+    report.write(html_string)
+    report.close()
+    
+
+
 if __name__ == '__main__':
     main()
