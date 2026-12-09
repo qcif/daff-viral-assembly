@@ -11,6 +11,12 @@ set -euo pipefail
 # -----------------------------------------------------------------------------
 
 NVME_MNT="/mnt/nvme"
+# Local NVMe disks are striped into a single RAID 0 array (the L48as_v3 has six
+# 1.8T disks, ~10.7T in total; a single disk left ~0.9T free after refdata).
+# The disks are ephemeral: they survive a reboot but are wiped on deallocation.
+NVME_RAID_DEV="/dev/md0"
+# Wait for apt locks (e.g. held by unattended-upgrades just after boot)
+APT_LOCK_TIMEOUT_SECS=600
 # Both containers download into /mnt/nvme/refdata/:
 #   refdata     → /mnt/nvme/refdata/  (core_nt, taxdump)
 #   refdata-wf4 → /mnt/nvme/refdata/  (kraken2, kaiju, pfam, etc.)
@@ -24,59 +30,282 @@ REFDATA_BLOB_URL="https://daffstandard.blob.core.windows.net/refdata-wf2/"
 # Downloading into /mnt/nvme/refdata so everything is under one directory
 REFDATA_WF4_BLOB_URL="https://daffstandard.blob.core.windows.net/refdata-wf4"
 
+# Written only after a download completes, so an interrupted download (e.g. a
+# reboot mid-staging) is retried instead of being mistaken for complete
+REFDATA_MARKER="$REFDATA_DIR/refdata/.staged-refdata-wf2"
+REFDATA_WF4_MARKER="$REFDATA_DIR/refdata/.staged-refdata-wf4"
+
+# Batch task working directories. Every task stages a full copy of its inputs
+# here, which overflowed the VM's temp disk on large runs. Batch does not allow
+# the node root to be relocated, so the workitems dir is bind-mounted from the
+# NVMe instead (transparent to the Batch agent and to task containers).
+BATCH_ROOT_DIR="${AZ_BATCH_NODE_ROOT_DIR:-/mnt/batch/tasks}"
+BATCH_WORKITEMS_DIR="$BATCH_ROOT_DIR/workitems"
+NVME_WORKITEMS_DIR="$NVME_MNT/batch-workitems"
+
+# Docker images and container writable layers. The Batch image's daemon.json
+# sets "graph": "/mnt/docker" (the temp disk), which fills up on long runs: any
+# file a task writes outside its workdir lands there, including azcopy's job
+# plan files during output upload. "graph" is the deprecated name for
+# "data-root" and Docker refuses to start if both are set, so it is replaced.
+DOCKER_DAEMON_JSON="/etc/docker/daemon.json"
+NVME_DOCKER_ROOT="$NVME_MNT/docker"
+
+# Disk usage logger for post-mortems of "no space left on device" failures.
+# Runs as a detached systemd unit so it outlives the start task. Logs go to
+# both the NVMe and the Batch shared dir (on the temp disk), so at least one
+# survives whichever disk fills; the shared copy can be fetched without SSH:
+#   az batch node file download --pool-id <pool> --node-id <node> \
+#     --file-path shared/disk-usage.log --destination disk-usage.log
+DISK_LOGGER_UNIT="disk-usage-logger"
+DISK_LOGGER_SCRIPT="/usr/local/bin/disk-usage-logger.sh"
+DISK_LOGGER_INTERVAL_SECS=600
+DISK_LOGGER_LOGS="$NVME_MNT/disk-usage.log ${AZ_BATCH_NODE_SHARED_DIR:-$BATCH_ROOT_DIR/shared}/disk-usage.log"
+
 # -----------------------------------------------------------------------------
 # FUNCTIONS
 # -----------------------------------------------------------------------------
 
-detect_nvme_device() {
-    echo "=== Detecting NVMe device ===" >&2
+detect_nvme_devices() {
+    # Prints one /dev path per line: every whole NVMe disk that is not mounted
+    # and has no partitions. This excludes OS/data disks on VM sizes that
+    # attach them over NVMe, while keeping disks that already belong to our
+    # RAID array (their only child is the md device, not a partition).
+    echo "=== Detecting local NVMe disks ===" >&2
     echo "Available block devices:" >&2
     lsblk >&2 || true
-    echo "NVMe devices:" >&2
-    ls -la /dev/nvme* >&2 || true
 
     local dev
-    dev=$(lsblk -ndo NAME,TYPE | awk '$2=="disk" {print $1}' | grep nvme | head -n 1)
-
-    if [[ -z "$dev" ]]; then
-        echo "ERROR: No NVMe disk detected via lsblk. Trying direct detection..." >&2
-        if [[ -b /dev/nvme0n1 ]]; then
-            dev="nvme0n1"
+    for dev in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk" && $1 ~ /^\/dev\/nvme/ {print $1}'); do
+        if lsblk -nro TYPE "$dev" | grep -qx part; then
+            echo "Skipping $dev: has partitions" >&2
+        elif [[ -n "$(lsblk -dno MOUNTPOINT "$dev")" ]]; then
+            echo "Skipping $dev: mounted" >&2
         else
-            echo "ERROR: No NVMe disk detected." >&2
-            exit 1
+            echo "$dev"
         fi
+    done
+}
+
+ensure_mdadm() {
+    if command -v mdadm >/dev/null 2>&1; then
+        return
+    fi
+    echo "Installing mdadm..." >&2
+    DEBIAN_FRONTEND=noninteractive apt-get \
+        -o DPkg::Lock::Timeout="$APT_LOCK_TIMEOUT_SECS" \
+        install -y mdadm >&2 || return 1
+}
+
+find_raid_array() {
+    # Prints the active md array that the given member disk belongs to, if any
+    lsblk -nrpo NAME,TYPE "$1" | awk '$2 ~ /^raid/ {print $1; exit}'
+}
+
+assemble_nvme_raid() {
+    # Prints the RAID device built from the given disks, reusing an existing
+    # array after a reboot (local NVMe keeps its data across reboots) and
+    # creating one on a fresh node. Device names can change between boots, so
+    # arrays are found from their members' superblocks rather than by name.
+    local devs=("$@")
+    local md
+
+    ensure_mdadm || return 1
+
+    md=$(find_raid_array "${devs[0]}")
+    if [[ -z "$md" ]] && mdadm --examine "${devs[0]}" >/dev/null 2>&1; then
+        echo "Found RAID superblocks; assembling existing array..." >&2
+        mdadm --assemble --scan >&2 || true
+        md=$(find_raid_array "${devs[0]}")
     fi
 
-    echo "Selected NVMe device: /dev/$dev" >&2
-    echo "/dev/$dev"
+    if [[ -n "$md" ]]; then
+        echo "Using existing RAID array $md" >&2
+    else
+        echo "Creating RAID 0 array $NVME_RAID_DEV from ${#devs[@]} disks..." >&2
+        # Clear stale signatures so mdadm doesn't stop to ask for confirmation
+        wipefs -a "${devs[@]}" >&2 || return 1
+        mdadm --create "$NVME_RAID_DEV" --run --level=0 \
+            --raid-devices="${#devs[@]}" "${devs[@]}" >&2 || return 1
+        md="$NVME_RAID_DEV"
+    fi
+
+    mdadm --detail "$md" >&2 || return 1
+    echo "$md"
 }
 
 mount_nvme() {
-    local dev="$1"
-    echo "=== Mounting NVMe device $dev ===" >&2
+    echo "=== Setting up NVMe volume at $NVME_MNT ===" >&2
 
-    mkdir -p "$NVME_MNT"
-
-    if ! blkid "$dev" >/dev/null 2>&1; then
-        echo "Formatting NVMe device $dev..." >&2
-        mkfs.ext4 -F "$dev"
-    else
-        echo "NVMe device $dev already formatted" >&2
-        blkid "$dev" >&2 || true
+    if mountpoint -q "$NVME_MNT"; then
+        echo "$NVME_MNT is already mounted — skipping." >&2
+        df -h "$NVME_MNT" >&2 || true
+        return
     fi
 
-    if ! mount | grep -q "$NVME_MNT"; then
-        echo "Mounting NVMe filesystem to $NVME_MNT..." >&2
-        mount "$dev" "$NVME_MNT"
-        echo "Mount successful" >&2
+    local devs=() vol
+    mapfile -t devs < <(detect_nvme_devices)
+    if [[ ${#devs[@]} -eq 0 ]]; then
+        echo "ERROR: No usable NVMe disks found" >&2
+        return 1
+    fi
+    echo "Usable NVMe disks (${#devs[@]}): ${devs[*]}" >&2
+
+    if [[ ${#devs[@]} -eq 1 ]]; then
+        vol="${devs[0]}"
     else
-        echo "NVMe already mounted at $NVME_MNT" >&2
+        vol=$(assemble_nvme_raid "${devs[@]}") || return 1
     fi
 
-    echo "Current mounts:" >&2
-    mount | grep nvme >&2 || true
+    if ! blkid "$vol" >/dev/null 2>&1; then
+        echo "Formatting $vol..." >&2
+        # -m 0: no root-reserved blocks (ext4 holds back 5% by default)
+        mkfs.ext4 -F -m 0 "$vol" >&2 || return 1
+    else
+        echo "$vol already formatted:" >&2
+        blkid "$vol" >&2 || true
+    fi
+
+    mkdir -p "$NVME_MNT" || return 1
+    mount "$vol" "$NVME_MNT" || return 1
+    echo "Mounted $vol at $NVME_MNT" >&2
     df -h "$NVME_MNT" >&2 || true
+}
+
+relocate_batch_workitems() {
+    echo "=== Relocating Batch task dirs to NVMe ===" >&2
+    echo "Batch workitems dir: $BATCH_WORKITEMS_DIR" >&2
+
+    if mountpoint -q "$BATCH_WORKITEMS_DIR"; then
+        echo "$BATCH_WORKITEMS_DIR is already a mount point — skipping." >&2
+        df -h "$BATCH_WORKITEMS_DIR" >&2 || true
+        return
+    fi
+
+    # NB: `set -e` is suppressed inside functions called from an `if`, so
+    # every critical command checks its own status
+    mkdir -p "$BATCH_WORKITEMS_DIR" "$NVME_WORKITEMS_DIR" || return 1
+
+    # Preserve anything the agent has already created (normally empty on a
+    # fresh node, as the start task runs before any job task)
+    if [[ -n "$(ls -A "$BATCH_WORKITEMS_DIR")" ]]; then
+        echo "Copying existing workitems contents to NVMe..." >&2
+        cp -a "$BATCH_WORKITEMS_DIR/." "$NVME_WORKITEMS_DIR/" || return 1
+    fi
+
+    # Match ownership/permissions of the original dir so the agent and task
+    # users can still write to it
+    chown --reference="$BATCH_WORKITEMS_DIR" "$NVME_WORKITEMS_DIR" || return 1
+    chmod --reference="$BATCH_WORKITEMS_DIR" "$NVME_WORKITEMS_DIR" || return 1
+
+    mount --bind "$NVME_WORKITEMS_DIR" "$BATCH_WORKITEMS_DIR" || return 1
+    echo "Bind-mounted $NVME_WORKITEMS_DIR -> $BATCH_WORKITEMS_DIR" >&2
+    df -h "$BATCH_WORKITEMS_DIR" >&2 || true
+}
+
+relocate_docker_root() {
+    echo "=== Relocating Docker data-root to NVMe ===" >&2
+    echo "Current Docker root: $(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo unknown)" >&2
+
+    # Always stop/start docker, even when already configured: after a reboot
+    # docker can start before the NVMe is mounted and would write its data
+    # under the bare /mnt/nvme mount point on the OS disk.
+    systemctl stop docker.socket docker || return 1
+
+    mkdir -p "$NVME_DOCKER_ROOT" || return 1
+
+    # Existing images are not carried over: the start task runs before any job
+    # task, and the only prefetched image (ubuntu:20.04) is pulled again on use.
+
+    # Rewrite daemon.json in place, keeping any other settings the Batch image
+    # relies on, but replacing "graph" with "data-root" (see DOCKER_DAEMON_JSON)
+    mkdir -p "$(dirname "$DOCKER_DAEMON_JSON")" || return 1
+    python3 - "$DOCKER_DAEMON_JSON" "$NVME_DOCKER_ROOT" <<'EOF' || return 1
+import json
+import os
+import sys
+
+path, data_root = sys.argv[1], sys.argv[2]
+config = {}
+if os.path.exists(path) and os.path.getsize(path) > 0:
+    with open(path) as f:
+        config = json.load(f)
+config.pop("graph", None)
+config["data-root"] = data_root
+with open(path, "w") as f:
+    json.dump(config, f, indent=2)
+EOF
+    echo "Docker daemon config:" >&2
+    cat "$DOCKER_DAEMON_JSON" >&2
+
+    if ! systemctl start docker; then
+        echo "ERROR: Docker failed to start. Recent docker logs:" >&2
+        journalctl -u docker -n 50 --no-pager >&2 || true
+        return 1
+    fi
+
+    local root_dir
+    root_dir=$(docker info --format '{{.DockerRootDir}}') || return 1
+    echo "Docker root dir: $root_dir" >&2
+    if [[ "$root_dir" != "$NVME_DOCKER_ROOT" ]]; then
+        echo "ERROR: Docker is not using $NVME_DOCKER_ROOT" >&2
+        return 1
+    fi
+}
+
+start_disk_logger() {
+    echo "=== Starting disk usage logger ===" >&2
+
+    # Quoted heredoc: variables are expanded when the logger runs, not here
+    cat > "$DISK_LOGGER_SCRIPT" <<'EOF' || return 1
+#!/usr/bin/env bash
+# Usage: disk-usage-logger.sh <interval_secs> <log_file>...
+interval="$1"
+shift
+
+# Append to every log; ignore failures, as one of the disks may be full
+log() {
+    local out log_file
+    out=$(cat)
+    for log_file in "$@"; do
+        { echo "$out" >> "$log_file"; } 2>/dev/null || true
+    done
+}
+
+# Each section is written as soon as it is ready, so a slow du never delays
+# the df output (the part that matters most when a disk fills)
+while true; do
+    {
+        echo "===== $(date -u +%Y-%m-%dT%H:%M:%SZ) ====="
+        echo "--- df (bytes)"
+        df -hT -x squashfs -x overlay 2>&1
+        echo "--- df (inodes)"
+        df -i -x squashfs -x overlay 2>&1
+    } | log "$@"
+    {
+        echo "--- largest dirs (excluding refdata)"
+        timeout 300 du -xh --max-depth=3 --exclude=/mnt/nvme/refdata \
+            / /mnt /mnt/nvme /tmp 2>/dev/null | sort -rh | head -n 25
+        echo "--- docker"
+        timeout 60 docker system df 2>&1
+        echo "containers: $(docker ps -aq 2>/dev/null | wc -l)" \
+            "(running: $(docker ps -q 2>/dev/null | wc -l))"
+        echo
+    } | log "$@"
+    sleep "$interval"
+done
+EOF
+    chmod +x "$DISK_LOGGER_SCRIPT" || return 1
+
+    # Replace any logger left over from a previous run of the start task
+    systemctl stop "$DISK_LOGGER_UNIT" 2>/dev/null || true
+    systemctl reset-failed "$DISK_LOGGER_UNIT" 2>/dev/null || true
+
+    # shellcheck disable=SC2086  # DISK_LOGGER_LOGS is a list of paths
+    systemd-run --unit="$DISK_LOGGER_UNIT" --nice=10 \
+        "$DISK_LOGGER_SCRIPT" "$DISK_LOGGER_INTERVAL_SECS" $DISK_LOGGER_LOGS \
+        || return 1
+    echo "Logging disk usage every ${DISK_LOGGER_INTERVAL_SECS}s to: $DISK_LOGGER_LOGS" >&2
 }
 
 install_azcopy() {
@@ -110,14 +339,20 @@ stage_refdata() {
     date >&2
 
     # Shared with taxodactyl: core_nt, taxdump
-    if [[ -d "$REFDATA_DIR/refdata/core_nt" ]]; then
+    if [[ -f "$REFDATA_MARKER" ]]; then
         echo "Shared refdata already staged at $REFDATA_DIR/refdata — skipping." >&2
         ls -lh "$REFDATA_DIR/refdata" >&2 || true
         return
     fi
+    if [[ -d "$REFDATA_DIR/refdata/core_nt" ]]; then
+        echo "Found core_nt without $REFDATA_MARKER: previous download was" \
+            "interrupted, downloading again" >&2
+    fi
 
+    # NB: `set -e` is suppressed inside functions called from an `if`, so
+    # every critical command checks its own status
     echo "Creating refdata directory: $REFDATA_DIR/refdata" >&2
-    mkdir -p "$REFDATA_DIR/refdata"
+    mkdir -p "$REFDATA_DIR/refdata" || return 1
 
     echo "Downloading shared refdata from: ${REFDATA_BLOB_URL}" >&2
     echo "Target: $REFDATA_DIR/refdata" >&2
@@ -130,8 +365,10 @@ stage_refdata() {
         "${REFDATA_DIR}/refdata" \
         --recursive \
         --check-md5 NoCheck \
-        --cap-mbps 0
+        --cap-mbps 0 \
+        || return 1
 
+    touch "$REFDATA_MARKER" || return 1
     echo "Shared refdata download completed" >&2
     du -sh "$REFDATA_DIR/refdata" >&2 || true
     date >&2
@@ -143,21 +380,28 @@ stage_refdata_wf4() {
 
     # Downloads into /mnt/nvme/refdata/ so everything lives under one root
     # wf4-specific: kraken2_db, kaiju_db, pfam, genomad_db, diamond, rvdb_taxonomy, rrna_ref
-    if [[ -d "$REFDATA_DIR/refdata/kraken2_db" ]]; then
+    if [[ -f "$REFDATA_WF4_MARKER" ]]; then
         echo "wf4 refdata already staged at $REFDATA_DIR/refdata — skipping." >&2
         ls -lh "$REFDATA_DIR/refdata" >&2 || true
         return
     fi
+    if [[ -d "$REFDATA_DIR/refdata/kraken2_db" ]]; then
+        echo "Found kraken2_db without $REFDATA_WF4_MARKER: previous download" \
+            "was interrupted, downloading again" >&2
+    fi
 
     echo "Downloading wf4 refdata from: ${REFDATA_WF4_BLOB_URL}" >&2
     echo "Target: $REFDATA_DIR/refdata" >&2
+    mkdir -p "$REFDATA_DIR/refdata" || return 1
     azcopy copy \
         "${REFDATA_WF4_BLOB_URL}/*" \
         "${REFDATA_DIR}/refdata" \
         --recursive \
         --check-md5 NoCheck \
-        --cap-mbps 0
+        --cap-mbps 0 \
+        || return 1
 
+    touch "$REFDATA_WF4_MARKER" || return 1
     echo "wf4 refdata download completed" >&2
     du -sh "$REFDATA_DIR/refdata" >&2 || true
     date >&2
@@ -215,27 +459,40 @@ restore_genomad_symlinks() {
 # MAIN
 # -----------------------------------------------------------------------------
 
-echo "===== START TASK: Begin staging refdata on NVMe =====" >&2
+echo "===== START TASK: Begin NVMe setup and refdata staging =====" >&2
 echo "Date: $(date)" >&2
 echo "User: $(whoami)" >&2
 echo "Working directory: $(pwd)" >&2
 
 echo "" >&2
-echo "STEP 1: Detecting NVMe device" >&2
-NVME_DEV=$(detect_nvme_device)
-echo "✓ Detected NVMe device: $NVME_DEV" >&2
-
-echo "" >&2
-echo "STEP 2: Mounting NVMe device" >&2
-if mount_nvme "$NVME_DEV"; then
-    echo "✓ NVMe device mounted successfully" >&2
+echo "STEP 1: Setting up NVMe volume" >&2
+if mount_nvme; then
+    echo "✓ NVMe volume mounted at $NVME_MNT" >&2
 else
-    echo "✗ Failed to mount NVMe device" >&2
+    echo "✗ Failed to set up NVMe volume" >&2
     exit 1
 fi
 
 echo "" >&2
-echo "STEP 3: Installing azcopy" >&2
+echo "STEP 2: Relocating Batch task dirs to NVMe" >&2
+if relocate_batch_workitems; then
+    echo "✓ Batch task dirs relocated" >&2
+else
+    echo "✗ Failed to relocate Batch task dirs" >&2
+    exit 1
+fi
+
+echo "" >&2
+echo "STEP 3: Relocating Docker data-root to NVMe" >&2
+if relocate_docker_root; then
+    echo "✓ Docker data-root relocated" >&2
+else
+    echo "✗ Failed to relocate Docker data-root" >&2
+    exit 1
+fi
+
+echo "" >&2
+echo "STEP 4: Installing azcopy" >&2
 if install_azcopy; then
     echo "✓ azcopy installed successfully" >&2
 else
@@ -244,7 +501,7 @@ else
 fi
 
 echo "" >&2
-echo "STEP 4: Staging shared reference data" >&2
+echo "STEP 5: Staging shared reference data" >&2
 if stage_refdata; then
     echo "✓ Shared reference data staging completed" >&2
 else
@@ -253,7 +510,7 @@ else
 fi
 
 echo "" >&2
-echo "STEP 5: Staging wf4-specific reference data" >&2
+echo "STEP 6: Staging wf4-specific reference data" >&2
 if stage_refdata_wf4; then
     echo "✓ wf4 reference data staging completed" >&2
 else
@@ -262,12 +519,21 @@ else
 fi
 
 echo "" >&2
-echo "STEP 6: Restoring geNomad mini-DB symlinks" >&2
+echo "STEP 7: Restoring geNomad mini-DB symlinks" >&2
 if restore_genomad_symlinks; then
     echo "✓ geNomad symlinks restored" >&2
 else
     echo "✗ Failed to restore geNomad symlinks" >&2
     exit 1
+fi
+
+echo "" >&2
+echo "STEP 8: Starting disk usage logger" >&2
+if start_disk_logger; then
+    echo "✓ Disk usage logger started" >&2
+else
+    # Diagnostics only: don't take the node out of service over it
+    echo "⚠ Failed to start disk usage logger (continuing)" >&2
 fi
 
 echo "" >&2
