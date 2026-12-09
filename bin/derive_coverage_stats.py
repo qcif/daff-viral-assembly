@@ -365,8 +365,13 @@ def add_best_contig_filters(df):
         ("species_updated", "best_contig_per_sp_rna_filter"),
         ("sacc", "best_contig_per_acc_filter"),
     ]
+    # idxmax keeps the first row among tied scores; sorting cov_filter
+    # alphabetically puts False ahead of True.
+    ranked = df.sort_values(
+        "cov_filter", key=lambda column: column.astype(str), kind="stable"
+    )
     for group_column, flag_column in groups_and_flags:
-        best_indices = df.groupby(group_column)["normalised_conf_score"].idxmax()
+        best_indices = ranked.groupby(group_column)["normalised_conf_score"].idxmax()
         df[flag_column] = df.index.isin(best_indices)
     return df
 

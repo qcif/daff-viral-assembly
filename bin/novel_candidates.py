@@ -66,9 +66,11 @@ def main():
     ]
     merged3_df_filt = merged3_df_filt[merged3_df_filt["length"] >= 500]
     merged3_df_filt = merged3_df_filt[merged3_df_filt["virus_score"] >= 0.99]
-    #Keep only contigs with no blast hits.
+    #Keep contigs with no blast hit, or only a low-identity hit (pident < 90).
     merged3_df_filt = merged3_df_filt[
-        merged3_df_filt["sacc"].isna() | (merged3_df_filt["sacc"].str.strip() == "")
+        merged3_df_filt["sacc"].isna()
+        | (merged3_df_filt["sacc"].str.strip() == "")
+        | (pd.to_numeric(merged3_df_filt["pident"], errors="coerce").fillna(0) < 90)
     ]
 
 

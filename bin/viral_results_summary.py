@@ -500,10 +500,15 @@ def build_diamond_rows(diamond_df):
         #family = str(row.get("family", "")).strip()
         #taxon = str(row.get("taxon", "")).strip()
         #taxonomy_label = f"{family}; {taxon}" if family else taxon
+        evidence = (
+            "Match to unidentified virus in a contig returning no or low-identity megablast hit"
+            if row.get("unidentified_low_blastn", False) and row["pident"] > 90
+            else "Low-identity viral match with contig length >= 1000 nt"
+        )
         rows.append(
             {
                 "Method": "Diamond",
-                "Evidence": f"Low-identity viral match with contig length >= 1000 nt",
+                "Evidence": evidence,
                 "Details": f"{row['seq_name']}; {row['pident']}% id; {row['qlen']} nt; {row['qcovhsp']:.1f}% qcovhsp",
                 "Taxonomy_classification": f"{row['family']}; {row['taxon']}",
                 "Sequence": f"{row['contig_seq']}"
@@ -546,7 +551,7 @@ def build_novel_rows(novel_df):
         rows.append(
             {
                 "Method": "Genomad",
-                "Evidence": "Functional evidence for a putative novel virus in a contig returning no megablast hit",
+                "Evidence": "Functional evidence for a putative novel virus in a contig returning no or low-identity megablast hit",
                 "Details": (
                     f"{row['seq_name']};  {row['length']} nt; "
                     f"virus_score={row['virus_score']:.4f}; "
@@ -1009,6 +1014,8 @@ def main():
     parser.add_argument("--diamond", required=True, help="Diamond matches file (*diamond_matches.txt)")
     parser.add_argument("--min-reads", type=int, default=1000, help="Strict minimum reads threshold (reads > min_reads)")
     parser.add_argument("--taxonomy", required=True, help="Path to the taxonomy file")
+    parser.add_argument("--novel-max-pident", type=float, default=90.0,
+                        help="Contigs whose best blast_novel hit has pident >= this value are excluded from novel candidates")
 
     args = parser.parse_args()
     sample_name = args.sample_name
@@ -1023,6 +1030,7 @@ def main():
     diamond = args.diamond
     min_reads = args.min_reads
     taxonomy = args.taxonomy
+    novel_max_pident = args.novel_max_pident
     
 
     df = parse_hmmscan_per_target(hmmscan)
@@ -1085,7 +1093,43 @@ def main():
             right_on = ['query_name'],
             how = 'left')
         
-    blast_results = read_result_table(blast_novel, ["qseqid", "sacc"])
+    blast_results = read_result_table(blast_novel, ["qseqid", "sacc", "pident", "species"])
+    if "species" not in blast_results.columns:
+        blast_results["species"] = ""
+    blast_results["pident"] = pd.to_numeric(blast_results["pident"], errors="coerce")
+    # Collapse to one row per contig, keeping its highest-identity hit.
+    blast_results = (
+        blast_results.dropna(subset=["qseqid"])
+        .sort_values("pident", ascending=False, na_position="last")
+        .drop_duplicates(subset=["qseqid"])[["qseqid", "sacc", "pident", "species"]]
+    )
+    # Placeholder names such as "Betaflexiviridae sp." mean the blastn hit is only
+    # resolved to genus/family level, not to a named species.
+    blast_results["unresolved_species"] = (
+        blast_results["species"].fillna("").astype(str).str.strip()
+        .str.contains(r"\bsp\.?$", case=False, regex=True)
+    )
+
+    diamond_results_raw = load_diamond_results(diamond)
+    fasta_diamond_df = pd.merge(fasta_df, diamond_results_raw, on = ['seq_name'], how = 'outer')
+    enriched_diamond_results = enrich_with_taxonomy(fasta_diamond_df, taxonomy)
+    enriched_diamond_results = enriched_diamond_results[
+        (enriched_diamond_results["qcovhsp"] >= 50) |
+        (
+            enriched_diamond_results["desc"]
+            .str.contains(
+                r"RNA[- ]dependent RNA polymerase|\bRdRp\b",
+                case=False,
+                na=False,
+                regex=True
+            )
+        )
+    ].copy()
+    enriched_diamond_results = enriched_diamond_results[enriched_diamond_results["pident"] >= 50].copy()
+    enriched_diamond_results = enriched_diamond_results.sort_values(by="pident", ascending=False)
+    diamond_mid_identity_contigs = set(
+        enriched_diamond_results.loc[enriched_diamond_results["pident"] <= 90, "seq_name"]
+    )
     fasta_genomad_hmmscan_blast_df = pd.merge(
         fasta_genomad_hmmscan_df, blast_results,
         left_on=['seq_name'], right_on=['qseqid'], how='outer',
@@ -1114,9 +1158,16 @@ def main():
     ]
     df_filt = df_filt_all_contigs[df_filt_all_contigs["length"] >= 1000]
     df_filt = df_filt[df_filt["virus_score"] >= 0.99]
-    #####Keep only contigs with no blast hits => novel candidates####
+    #####Keep contigs with no blast hit, or only a low-identity hit => novel candidates####
+    # Also keep contigs whose blastn hit is only resolved to genus/family level
+    # (e.g. "Betaflexiviridae sp.") when blastx identity is 50-90%.
     df_filt = df_filt[
-        df_filt["sacc"].isna() | (df_filt["sacc"].str.strip() == "")
+        (df_filt["sacc"].str.strip() == "")
+        | (df_filt["pident"].fillna(0) < novel_max_pident)
+        | (
+            df_filt["unresolved_species"].fillna(False).astype(bool)
+            & df_filt["seq_name"].isin(diamond_mid_identity_contigs)
+        )
     ]
 
 
@@ -1166,27 +1217,24 @@ def main():
     megablast_df = blast_df.copy()
     #novel_df = pd.read_csv(args., sep="\t", dtype=str)
     #diamond_df = pd.read_csv(args.diamond, sep="\t", dtype=str)
-    diamond_results_path = diamond
-    
-    #diamond_results_raw, diamond_results, diamond_novel_candidate_results = load_diamond_results(diamond_results_path)
-    diamond_results_raw = load_diamond_results(diamond_results_path)
-    fasta_diamond_df = pd.merge(fasta_df, diamond_results_raw, on = ['seq_name'], how = 'outer')
-    enriched_diamond_results = enrich_with_taxonomy(fasta_diamond_df, taxonomy)
-    enriched_diamond_results = enriched_diamond_results[
-        (enriched_diamond_results["qcovhsp"] >= 50) |
-        (
-            enriched_diamond_results["desc"]
-            .str.contains(
-                r"RNA[- ]dependent RNA polymerase|\bRdRp\b",
-                case=False,
-                na=False,
-                regex=True
-            )
-        )
+
+    # Hits to "unidentified" taxa are not informative of a known virus, so keep them
+    # regardless of blastx identity when the contig has no or only a low-identity blastn hit.
+    low_blastn_identity = ~enriched_diamond_results["seq_name"].isin(
+        blast_results.loc[blast_results["pident"] >= novel_max_pident, "qseqid"]
+    )
+    unidentified_diamond_hit = (
+        enriched_diamond_results["taxon"]
+        .fillna("")
+        .astype(str)
+        .str.contains("unidentified", case=False)
+    )
+    enriched_diamond_results["unidentified_low_blastn"] = unidentified_diamond_hit & low_blastn_identity
+    diamond_novel_candidate_results = enriched_diamond_results[
+        ((enriched_diamond_results["pident"] <= 90) | enriched_diamond_results["unidentified_low_blastn"])
+        & (enriched_diamond_results["qlen"] >= 1000)
     ].copy()
-    enriched_diamond_results = enriched_diamond_results[enriched_diamond_results["pident"] >= 50].copy()
-    enriched_diamond_results = enriched_diamond_results.sort_values(by="pident", ascending=False)
-    diamond_novel_candidate_results = enriched_diamond_results[(enriched_diamond_results["pident"] <= 90) & (enriched_diamond_results["qlen"] >= 1000)].copy()
+    enriched_diamond_results = enriched_diamond_results.drop(columns=["unidentified_low_blastn"])
 
     
     enriched_diamond_results.to_csv(f"{args.sample_name}_filtered_diamond_results.tsv", sep="\t", index=False)
