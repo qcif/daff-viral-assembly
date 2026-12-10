@@ -303,12 +303,32 @@ def main():
 
 
 
-    new_names = ["Sample", "Raw reads", "Quality filtered reads", "Mean raw read length", "Mean filtered read length", "GC content", "rRNA cleaned reads", "PhiX cleaned reads", "% qfiltered", "% cleaned", "Quality filtered reads flag", "Clean reads flag", "QC flag"]
-    run_data_df.columns = new_names
+    #new_names = ["Sample", "Raw reads", "Quality filtered reads", "Mean raw read length", "Mean filtered read length", "GC content", "rRNA cleaned reads", "PhiX cleaned reads", "% qfiltered", "% cleaned", "Quality filtered reads flag", "Clean reads flag", "QC flag"]
+    #run_data_df.columns = new_names
+
+    new_names = [
+        "Sample",
+        "Raw reads",
+        "Quality filtered reads",
+        "Mean raw read length",
+        "Mean filtered read length",
+        "GC content",
+        "rRNA cleaned reads",
+        "PhiX cleaned reads",
+        "% qfiltered",
+        "% cleaned",
+        "Quality filtered reads flag",
+        "Clean reads flag",
+        "QC flag"
+    ]
+
+    # Create a separate dataframe for presentation
+    html_df = run_data_df.copy()
+    html_df.columns = new_names
 
     run_data_df.to_csv("run_qc_report.txt", index = None, sep="\t")
     count_cols = ["Raw reads", "Quality filtered reads", "rRNA cleaned reads", "PhiX cleaned reads"]
-    summary_table = run_data_df.to_html(
+    summary_table = html_df.to_html(
         index=False,
         formatters={
             col: lambda value: f"{value:,}" if pd.notna(value) else ""
